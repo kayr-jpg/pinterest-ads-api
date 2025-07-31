@@ -11,11 +11,5 @@
       "src": "/(.*)",
       "dest": "api/index.py"
     }
-  ],
-  "env": {
-    "PINTEREST_ACCESS_TOKEN": "@pinterest-access-token",
-    "PINTEREST_AD_ACCOUNT_ID": "@pinterest-ad-account-id",
-    "PINTEREST_APP_ID": "@pinterest-app-id",
-    "PINTEREST_APP_SECRET": "@pinterest-app-secret"
-  }
+  ]
 }

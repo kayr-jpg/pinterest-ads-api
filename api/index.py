@@ -806,7 +806,7 @@ def get_video_analytics(campaign_id):
 
     return jsonify(summary)
 
-@@app.route('/campaigns/<campaign_id>/placement-insights')
+@app.route('/campaigns/<campaign_id>/placement-insights')
 @safe_api_response
 def get_placement_insights(campaign_id):
     """Get performance breakdown by placement (device type and platform)"""

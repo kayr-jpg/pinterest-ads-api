@@ -282,7 +282,7 @@ def health_check():
     """Health check endpoint"""
     return jsonify({
         "status": "Pinterest Ads API is running",
-        "version": "2.1.0",
+        "version": "2.2.0",  # Updated version
         "timestamp": datetime.now().isoformat(),
         "features": [
             "✅ Campaign, AdGroup, and Ad level analytics",
@@ -294,7 +294,8 @@ def health_check():
             "✅ Keyword analytics",
             "✅ Custom audiences",
             "✅ Rate limiting and error handling",
-            "✅ USD currency support"
+            "✅ USD currency support",
+            "✅ Custom date ranges (NEW)"  # Added this
         ],
         "endpoints": {
             "health": "/",
@@ -314,6 +315,10 @@ def health_check():
             "placement_insights": "/campaigns/<campaign_id>/placement-insights",
             "interest_analytics": "/campaigns/<campaign_id>/interest-analytics",
             "pin_performance": "/pin-performance"
+        },
+        "date_range_options": {
+            "presets": ["TODAY", "YESTERDAY", "LAST_7_DAYS", "LAST_14_DAYS", "LAST_30_DAYS"],
+            "custom": "Use start_date and end_date parameters (format: YYYY-MM-DD)"
         }
     })
 
@@ -412,10 +417,16 @@ def get_campaigns():
 @safe_api_response
 def get_campaign_analytics(campaign_id):
     """Get performance metrics for a campaign"""
-    date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
-    granularity = request.args.get('granularity', 'DAY')
+    # Check for custom dates first
+    start_date = request.args.get('start_date')
+    end_date = request.args.get('end_date')
 
-    start_date, end_date = get_date_range(date_preset)
+    # If no custom dates provided, fall back to date_preset
+    if not start_date or not end_date:
+        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
+        start_date, end_date = get_date_range(date_preset)
+
+    granularity = request.args.get('granularity', 'DAY')
 
     # Use provided metrics or defaults
     metrics_param = request.args.get('metrics')
@@ -514,10 +525,16 @@ def get_ad_groups(campaign_id):
 @safe_api_response
 def get_ad_group_analytics(ad_group_id):
     """Get performance metrics for an ad group"""
-    date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
-    granularity = request.args.get('granularity', 'DAY')
+    # Check for custom dates first
+    start_date = request.args.get('start_date')
+    end_date = request.args.get('end_date')
 
-    start_date, end_date = get_date_range(date_preset)
+    # If no custom dates provided, fall back to date_preset
+    if not start_date or not end_date:
+        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
+        start_date, end_date = get_date_range(date_preset)
+
+    granularity = request.args.get('granularity', 'DAY')
 
     # Use provided metrics or defaults
     metrics_param = request.args.get('metrics')
@@ -612,10 +629,16 @@ def get_ads(ad_group_id):
 @safe_api_response
 def get_ad_analytics(ad_id):
     """Get performance metrics for an individual ad"""
-    date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
-    granularity = request.args.get('granularity', 'DAY')
+    # Check for custom dates first
+    start_date = request.args.get('start_date')
+    end_date = request.args.get('end_date')
 
-    start_date, end_date = get_date_range(date_preset)
+    # If no custom dates provided, fall back to date_preset
+    if not start_date or not end_date:
+        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
+        start_date, end_date = get_date_range(date_preset)
+
+    granularity = request.args.get('granularity', 'DAY')
 
     # Use provided metrics or defaults
     metrics_param = request.args.get('metrics')
@@ -662,10 +685,16 @@ def get_ad_analytics(ad_id):
 @safe_api_response
 def get_account_analytics():
     """Get account-level performance analytics"""
-    date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
-    granularity = request.args.get('granularity', 'DAY')
+    # Check for custom dates first
+    start_date = request.args.get('start_date')
+    end_date = request.args.get('end_date')
 
-    start_date, end_date = get_date_range(date_preset)
+    # If no custom dates provided, fall back to date_preset
+    if not start_date or not end_date:
+        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
+        start_date, end_date = get_date_range(date_preset)
+
+    granularity = request.args.get('granularity', 'DAY')
 
     # Use provided metrics or defaults
     metrics_param = request.args.get('metrics')
@@ -714,9 +743,14 @@ def get_account_analytics():
 @safe_api_response
 def get_video_analytics(campaign_id):
     """Get detailed video performance metrics for campaigns with video ads"""
-    date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
+    # Check for custom dates first
+    start_date = request.args.get('start_date')
+    end_date = request.args.get('end_date')
 
-    start_date, end_date = get_date_range(date_preset)
+    # If no custom dates provided, fall back to date_preset
+    if not start_date or not end_date:
+        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
+        start_date, end_date = get_date_range(date_preset)
 
     # Video-specific metrics
     video_metrics = get_default_metrics("video")
@@ -772,13 +806,18 @@ def get_video_analytics(campaign_id):
 
     return jsonify(summary)
 
-@app.route('/campaigns/<campaign_id>/placement-insights')
+@@app.route('/campaigns/<campaign_id>/placement-insights')
 @safe_api_response
 def get_placement_insights(campaign_id):
     """Get performance breakdown by placement (device type and platform)"""
-    date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
+    # Check for custom dates first
+    start_date = request.args.get('start_date')
+    end_date = request.args.get('end_date')
 
-    start_date, end_date = get_date_range(date_preset)
+    # If no custom dates provided, fall back to date_preset
+    if not start_date or not end_date:
+        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
+        start_date, end_date = get_date_range(date_preset)
 
     # Get analytics by device type - using ad group level for more detail
     metrics = [
@@ -873,9 +912,14 @@ def get_placement_insights(campaign_id):
 @safe_api_response
 def get_interest_analytics(campaign_id):
     """Get performance analytics by interest targeting"""
-    date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
+    # Check for custom dates first
+    start_date = request.args.get('start_date')
+    end_date = request.args.get('end_date')
 
-    start_date, end_date = get_date_range(date_preset)
+    # If no custom dates provided, fall back to date_preset
+    if not start_date or not end_date:
+        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
+        start_date, end_date = get_date_range(date_preset)
 
     # First get ad groups to analyze interest targeting
     ad_groups_params = {
@@ -994,10 +1038,16 @@ def get_pin_performance():
     """Get detailed performance metrics for individual pins across campaigns"""
     campaign_id = request.args.get('campaign_id')
     ad_group_id = request.args.get('ad_group_id')
-    date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
     limit = int(request.args.get('limit', 20))
 
-    start_date, end_date = get_date_range(date_preset)
+    # Check for custom dates first
+    start_date = request.args.get('start_date')
+    end_date = request.args.get('end_date')
+
+    # If no custom dates provided, fall back to date_preset
+    if not start_date or not end_date:
+        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
+        start_date, end_date = get_date_range(date_preset)
 
     # Get ads to find pins
     if ad_group_id:

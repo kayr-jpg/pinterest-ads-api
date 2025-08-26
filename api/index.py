@@ -1,45 +1,181 @@
 #!/usr/bin/env python3
+#!/usr/bin/env python3
 """
-Pinterest Ads API Server for Vercel - Production Ready v2.1
-Based on Pinterest Ads API v5
+Pinterest Ads API Server for Vercel - Production Ready v3.0
+OAuth2 (auth code + refresh) with auto-refresh + 401 retry
 Read-only implementation with comprehensive metrics support
-Includes placement/interest/pin analytics
 """
 
-import json
 import os
-import requests
 import time
+import json
+import base64
 import logging
+import requests
 from datetime import datetime, timedelta
 from functools import wraps
+from urllib.parse import urlencode
+
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-logger = logging.getLogger(__name__)
+# -----------------------------------------------------------------------------
+# Logging
+# -----------------------------------------------------------------------------
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger("pinterest-api")
 
-# Create Flask app
+# -----------------------------------------------------------------------------
+# Flask
+# -----------------------------------------------------------------------------
 app = Flask(__name__)
-CORS(app)  # Enable CORS for all routes
+CORS(app)
 
-# Pinterest Ads API configuration from environment variables
-PINTEREST_ACCESS_TOKEN = os.environ.get('PINTEREST_ACCESS_TOKEN')
-PINTEREST_AD_ACCOUNT_ID = os.environ.get('PINTEREST_AD_ACCOUNT_ID')
-PINTEREST_APP_ID = os.environ.get('PINTEREST_APP_ID')
-PINTEREST_APP_SECRET = os.environ.get('PINTEREST_APP_SECRET')
+# -----------------------------------------------------------------------------
+# Config / Constants
+# -----------------------------------------------------------------------------
+# Required envs (4):
+APP_ID = os.environ.get("PINTEREST_APP_ID")
+APP_SECRET = os.environ.get("PINTEREST_APP_SECRET")
+AD_ACCOUNT_ID = os.environ.get("PINTEREST_AD_ACCOUNT_ID")
+INITIAL_REFRESH_TOKEN = os.environ.get("PINTEREST_REFRESH_TOKEN")  # one-time paste after OAuth
+
 PINTEREST_API_VERSION = "v5"
 PINTEREST_BASE_URL = f"https://api.pinterest.com/{PINTEREST_API_VERSION}"
 
-# Rate limiting configuration
+# OAuth endpoints
+OAUTH_AUTHORIZE_URL = "https://www.pinterest.com/oauth"
+OAUTH_TOKEN_URL = "https://api.pinterest.com/v5/oauth/token"
+REDIRECT_PATH = "/oauth/callback"  # Must be whitelisted in Pinterest app settings
+
+# Rate limiting config
 CALLS_PER_MINUTE = 30
 MIN_INTERVAL = 60.0 / CALLS_PER_MINUTE
-last_api_call = [0.0]
+_last_api_call = [0.0]
 
-# Pinterest API v5 Metric Names - Comprehensive list
+# -----------------------------------------------------------------------------
+# Helpers
+# -----------------------------------------------------------------------------
+def rate_limit(func):
+    """Decorator to rate limit API calls."""
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        elapsed = time.time() - _last_api_call[0]
+        wait = MIN_INTERVAL - elapsed
+        if wait > 0:
+            logger.info(f"Rate limiting: waiting {wait:.2f}s")
+            time.sleep(wait)
+        result = func(*args, **kwargs)
+        _last_api_call[0] = time.time()
+        return result
+    return wrapper
+
+def safe_api_response(func):
+    """Decorator to wrap endpoint exceptions in a JSON error."""
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except Exception as e:
+            logger.exception(f"API call failed in {func.__name__}: {e}")
+            return jsonify({
+                "error": True,
+                "message": str(e),
+                "function": func.__name__,
+                "timestamp": datetime.now().isoformat()
+            }), 500
+    return wrapper
+
+def get_redirect_uri():
+    """
+    Computes redirect URI. Prefer BASE_URL env if set.
+    Otherwise uses X-Forwarded-* headers (Vercel) or request.host.
+    """
+    base_url = os.environ.get("BASE_URL")
+    if base_url:
+        return f"{base_url}{REDIRECT_PATH}"
+    proto = request.headers.get("X-Forwarded-Proto", "https")
+    host = request.headers.get("X-Forwarded-Host") or request.host
+    return f"{proto}://{host}{REDIRECT_PATH}"
+
+# -----------------------------------------------------------------------------
+# Token Manager
+# -----------------------------------------------------------------------------
+class TokenManager:
+    """
+    Handles OAuth 2.0 token lifecycle:
+      - exchange authorization code for access/refresh tokens
+      - refresh access tokens as needed
+      - cache access token in-memory until near-expiry
+    Persist refresh_token in env (simplest) or external KV if desired.
+    """
+    def __init__(self):
+        self._access_token = None
+        self._access_expiry = 0  # epoch seconds
+        self._refresh_token = INITIAL_REFRESH_TOKEN
+
+    def _now(self) -> int:
+        return int(time.time())
+
+    def _basic_auth_header(self) -> dict:
+        b64 = base64.b64encode(f"{APP_ID}:{APP_SECRET}".encode()).decode()
+        return {"Authorization": f"Basic {b64}"}
+
+    def _save_from_token_response(self, payload: dict):
+        at = payload.get("access_token")
+        if not at:
+            raise Exception("Token response missing access_token")
+        self._access_token = at
+        expires_in = int(payload.get("expires_in", 3600))  # Pinterest usually ~30d, default to 1h
+        # Refresh 60s early; also ensure a sane minimum
+        self._access_expiry = self._now() + max(expires_in - 60, 300)
+        rt = payload.get("refresh_token")
+        if rt:
+            self._refresh_token = rt
+            # If using KV instead of env, persist here.
+
+    def get_access_token(self, force: bool = False) -> str:
+        if force or not self._access_token or self._now() >= self._access_expiry:
+            self.refresh_access_token()
+        return self._access_token
+
+    # --- OAuth Flows ---
+    def exchange_code_for_tokens(self, code: str, redirect_uri: str) -> dict:
+        data = {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": redirect_uri,
+        }
+        headers = {**self._basic_auth_header(), "Content-Type": "application/x-www-form-urlencoded"}
+        r = requests.post(OAUTH_TOKEN_URL, data=data, headers=headers, timeout=30)
+        if r.status_code != 200:
+            raise Exception(f"Token exchange failed ({r.status_code}): {r.text}")
+        payload = r.json()
+        self._save_from_token_response(payload)
+        return payload
+
+    def refresh_access_token(self) -> str:
+        if not self._refresh_token:
+            raise Exception("Missing refresh_token. Run /oauth/start → /oauth/callback once or set PINTEREST_REFRESH_TOKEN.")
+        data = {"grant_type": "refresh_token", "refresh_token": self._refresh_token}
+        headers = {**self._basic_auth_header(), "Content-Type": "application/x-www-form-urlencoded"}
+        r = requests.post(OAUTH_TOKEN_URL, data=data, headers=headers, timeout=30)
+        if r.status_code != 200:
+            raise Exception(f"Refresh failed ({r.status_code}): {r.text}")
+        payload = r.json()
+        self._save_from_token_response(payload)
+        return self._access_token
+
+token_manager = TokenManager()
+
+def _auth_headers() -> dict:
+    at = token_manager.get_access_token()
+    return {"Authorization": f"Bearer {at}", "Content-Type": "application/json"}
+
+# -----------------------------------------------------------------------------
+# Pinterest Metrics (unchanged from your list, trimmed duplicates if any)
+# -----------------------------------------------------------------------------
 PINTEREST_METRICS = {
-    # Core Performance Metrics
     "spend": "SPEND_IN_DOLLAR",
     "spend_micro": "SPEND_IN_MICRO_DOLLAR",
     "impressions": "PAID_IMPRESSION",
@@ -51,8 +187,6 @@ PINTEREST_METRICS = {
     "cpm_micro": "CPM_IN_MICRO_DOLLAR",
     "cpc": "ECPC_IN_DOLLAR",
     "cpc_micro": "ECPC_IN_MICRO_DOLLAR",
-
-    # Engagement Metrics
     "engagement": "TOTAL_ENGAGEMENT",
     "engagement_rate": "ENGAGEMENT_RATE",
     "saves": "REPIN_1",
@@ -60,8 +194,6 @@ PINTEREST_METRICS = {
     "pin_clicks": "PIN_CLICK",
     "outbound_clicks": "OUTBOUND_CLICK_1",
     "total_saves": "TOTAL_REPIN_RATE",
-
-    # Conversion Metrics
     "conversions": "TOTAL_CONVERSIONS",
     "conversions_checkout": "TOTAL_CHECKOUT",
     "conversions_lead": "TOTAL_LEAD",
@@ -69,19 +201,13 @@ PINTEREST_METRICS = {
     "conversions_page_visit": "TOTAL_PAGE_VISIT",
     "conversions_add_to_cart": "TOTAL_ADD_TO_CART",
     "conversions_custom": "TOTAL_CUSTOM",
-
-    # Cost Per Action Metrics
     "cost_per_conversion": "COST_PER_CONVERSION",
     "cost_per_lead": "COST_PER_LEAD",
     "cost_per_checkout": "WEB_CHECKOUT_COST_PER_ACTION",
     "cost_per_page_visit": "PAGE_VISIT_COST_PER_ACTION",
-
-    # ROAS Metrics
     "roas": "CHECKOUT_ROAS",
     "roas_custom": "CUSTOM_ROAS",
     "roas_page_visit": "PAGE_VISIT_ROAS",
-
-    # Video Metrics
     "video_views": "TOTAL_VIDEO_MRC_VIEWS",
     "video_starts": "TOTAL_VIDEO_P0_COMBINED",
     "video_25_complete": "TOTAL_VIDEO_P25_COMBINED",
@@ -91,214 +217,178 @@ PINTEREST_METRICS = {
     "video_100_complete": "TOTAL_VIDEO_P100_COMPLETE",
     "video_avg_watch_time": "TOTAL_VIDEO_AVG_WATCHTIME_IN_SECOND",
     "video_3sec_views": "TOTAL_VIDEO_3SEC_VIEWS",
-
-    # Additional Metrics
     "frequency": "TOTAL_IMPRESSION_FREQUENCY",
     "reach": "TOTAL_IMPRESSION_USER",
     "web_sessions": "TOTAL_WEB_SESSIONS"
 }
 
-def rate_limit(func):
-    """Decorator to rate limit API calls"""
-    @wraps(func)
-    def wrapper(*args, **kwargs):
-        elapsed = time.time() - last_api_call[0]
-        left_to_wait = MIN_INTERVAL - elapsed
-        if left_to_wait > 0:
-            logger.info(f"Rate limiting: waiting {left_to_wait:.2f} seconds")
-            time.sleep(left_to_wait)
-
-        result = func(*args, **kwargs)
-        last_api_call[0] = time.time()
-        return result
-    return wrapper
-
+# -----------------------------------------------------------------------------
+# HTTP layer to Pinterest with auto-refresh + retry
+# -----------------------------------------------------------------------------
 @rate_limit
 def make_pinterest_request(method: str, endpoint: str, params: dict = None, data: dict = None, max_retries=3):
-    """Make authenticated request to Pinterest API with retry logic and rate limiting"""
-    if not PINTEREST_ACCESS_TOKEN:
-        raise Exception("PINTEREST_ACCESS_TOKEN environment variable not set")
-
     if params is None:
         params = {}
-
-    # Build full URL
     url = f"{PINTEREST_BASE_URL}/{endpoint}"
-
-    # Set up headers
-    headers = {
-        'Authorization': f'Bearer {PINTEREST_ACCESS_TOKEN}',
-        'Content-Type': 'application/json'
-    }
 
     for attempt in range(max_retries):
         try:
-            logger.info(f"API Call Attempt {attempt + 1}: {method} {endpoint}")
-
+            headers = _auth_headers()
+            logger.info(f"API Attempt {attempt+1}: {method} {endpoint}")
             if method == "GET":
-                response = requests.get(url, params=params, headers=headers, timeout=30)
+                resp = requests.get(url, params=params, headers=headers, timeout=30)
             elif method == "POST":
-                response = requests.post(url, json=data, headers=headers, timeout=30)
+                resp = requests.post(url, json=data, headers=headers, timeout=30)
             elif method == "PATCH":
-                response = requests.patch(url, json=data, headers=headers, timeout=30)
+                resp = requests.patch(url, json=data, headers=headers, timeout=30)
             elif method == "DELETE":
-                response = requests.delete(url, headers=headers, timeout=30)
-
-            # Log response status
-            logger.info(f"API Response Status: {response.status_code}")
-
-            # Handle different response codes
-            if response.status_code == 200:
-                return response.json()
-            elif response.status_code == 201:
-                return response.json()
-            elif response.status_code == 204:
-                return {"success": True, "message": "Operation completed successfully"}
-            elif response.status_code == 429:  # Rate limit
-                wait_time = min(2 ** attempt * 60, 300)
-                logger.warning(f"Rate limited. Waiting {wait_time} seconds before retry")
-                if attempt < max_retries - 1:
-                    time.sleep(wait_time)
-                    continue
-                else:
-                    raise Exception(f"Rate limit exceeded after {max_retries} attempts")
-            elif response.status_code in [401, 403]:
-                error_msg = response.json().get('message', 'Authentication failed')
-                raise Exception(f"Authentication error: {error_msg}")
+                resp = requests.delete(url, headers=headers, timeout=30)
             else:
-                response.raise_for_status()
+                raise Exception(f"Unsupported method {method}")
 
-        except requests.exceptions.HTTPError as e:
-            error_response = response.json() if response.content else {}
-            error_msg = error_response.get('message', str(e))
-            logger.error(f"HTTP error {response.status_code}: {error_msg}")
-            raise Exception(f"Pinterest API error ({response.status_code}): {error_msg}")
-
-        except requests.exceptions.Timeout:
-            wait_time = 30 * (attempt + 1)
-            logger.warning(f"Request timeout. Waiting {wait_time} seconds before retry")
-            if attempt < max_retries - 1:
+            code = resp.status_code
+            logger.info(f"Pinterest response: {code}")
+            if code in (200, 201):
+                return resp.json()
+            if code == 204:
+                return {"success": True, "message": "Operation completed successfully"}
+            if code == 401:
+                # Try exactly once to refresh on 401
+                if attempt == 0:
+                    logger.warning("401 Unauthorized. Forcing refresh then retrying.")
+                    token_manager.get_access_token(force=True)
+                    continue
+                msg = resp.json().get("message", "Authentication failed") if resp.content else "Authentication failed"
+                raise Exception(f"Authentication error after refresh: {msg}")
+            if code == 429:
+                wait_time = min(2 ** attempt * 60, 300)
+                logger.warning(f"Rate limited. Waiting {wait_time}s before retry.")
                 time.sleep(wait_time)
                 continue
-            else:
-                raise Exception(f"Request timeout after {max_retries} attempts")
 
+            # Other errors
+            resp.raise_for_status()
+
+        except requests.exceptions.HTTPError as e:
+            err_json = {}
+            try:
+                err_json = resp.json() if resp.content else {}
+            except Exception:
+                pass
+            err_msg = err_json.get("message", str(e))
+            logger.error(f"HTTP error {resp.status_code}: {err_msg}")
+            raise Exception(f"Pinterest API error ({resp.status_code}): {err_msg}")
+        except requests.exceptions.Timeout:
+            wait_time = 30 * (attempt + 1)
+            logger.warning(f"Timeout. Waiting {wait_time}s then retry.")
+            time.sleep(wait_time)
+            continue
         except Exception as e:
-            logger.error(f"Unexpected error: {str(e)}")
+            logger.error(f"Unexpected error: {e}")
             if attempt < max_retries - 1:
                 time.sleep(10)
                 continue
-            else:
-                raise
+            raise
 
+# -----------------------------------------------------------------------------
+# Utility: dates + defaults
+# -----------------------------------------------------------------------------
 def get_date_range(date_preset: str):
-    """Convert date preset to actual date range for Pinterest"""
     today = datetime.now()
-
     if date_preset == "TODAY":
-        start_date = end_date = today.strftime("%Y-%m-%d")
+        start = end = today.strftime("%Y-%m-%d")
     elif date_preset == "YESTERDAY":
-        yesterday = today - timedelta(days=1)
-        start_date = end_date = yesterday.strftime("%Y-%m-%d")
+        y = today - timedelta(days=1)
+        start = end = y.strftime("%Y-%m-%d")
     elif date_preset == "LAST_7_DAYS":
-        start_date = (today - timedelta(days=7)).strftime("%Y-%m-%d")
-        end_date = today.strftime("%Y-%m-%d")
+        start = (today - timedelta(days=7)).strftime("%Y-%m-%d"); end = today.strftime("%Y-%m-%d")
     elif date_preset == "LAST_14_DAYS":
-        start_date = (today - timedelta(days=14)).strftime("%Y-%m-%d")
-        end_date = today.strftime("%Y-%m-%d")
+        start = (today - timedelta(days=14)).strftime("%Y-%m-%d"); end = today.strftime("%Y-%m-%d")
     elif date_preset == "LAST_30_DAYS":
-        start_date = (today - timedelta(days=30)).strftime("%Y-%m-%d")
-        end_date = today.strftime("%Y-%m-%d")
+        start = (today - timedelta(days=30)).strftime("%Y-%m-%d"); end = today.strftime("%Y-%m-%d")
     else:
-        # Default to last 7 days
-        start_date = (today - timedelta(days=7)).strftime("%Y-%m-%d")
-        end_date = today.strftime("%Y-%m-%d")
-
-    return start_date, end_date
+        start = (today - timedelta(days=7)).strftime("%Y-%m-%d"); end = today.strftime("%Y-%m-%d")
+    return start, end
 
 def get_default_metrics(level="campaign"):
-    """Get default metrics based on reporting level"""
-    base_metrics = [
-        "SPEND_IN_DOLLAR",
-        "PAID_IMPRESSION",
-        "CLICKTHROUGH_1",
-        "CTR",
-        "CPM_IN_DOLLAR",
-        "ECPC_IN_DOLLAR",
-        "TOTAL_ENGAGEMENT",
-        "REPIN_1",
-        "REPIN_RATE",
-        "OUTBOUND_CLICK_1"
+    base = [
+        "SPEND_IN_DOLLAR","PAID_IMPRESSION","CLICKTHROUGH_1","CTR",
+        "CPM_IN_DOLLAR","ECPC_IN_DOLLAR","TOTAL_ENGAGEMENT",
+        "REPIN_1","REPIN_RATE","OUTBOUND_CLICK_1"
     ]
-
-    conversion_metrics = [
-        "TOTAL_CONVERSIONS",
-        "TOTAL_CHECKOUT",
-        "TOTAL_LEAD",
-        "TOTAL_SIGNUP",
-        "TOTAL_PAGE_VISIT",
-        "COST_PER_LEAD"
-    ]
-
+    conversions = ["TOTAL_CONVERSIONS","TOTAL_CHECKOUT","TOTAL_LEAD","TOTAL_SIGNUP","TOTAL_PAGE_VISIT","COST_PER_LEAD"]
     if level == "video":
-        video_metrics = [
-            "TOTAL_VIDEO_MRC_VIEWS",
-            "TOTAL_VIDEO_P0_COMBINED",
-            "TOTAL_VIDEO_P25_COMBINED",
-            "TOTAL_VIDEO_P50_COMBINED",
-            "TOTAL_VIDEO_P75_COMBINED",
-            "TOTAL_VIDEO_P100_COMPLETE",
+        video = [
+            "TOTAL_VIDEO_MRC_VIEWS","TOTAL_VIDEO_P0_COMBINED","TOTAL_VIDEO_P25_COMBINED",
+            "TOTAL_VIDEO_P50_COMBINED","TOTAL_VIDEO_P75_COMBINED","TOTAL_VIDEO_P100_COMPLETE",
             "TOTAL_VIDEO_AVG_WATCHTIME_IN_SECOND"
         ]
-        return base_metrics + video_metrics
+        return base + video
+    return base + conversions
 
-    return base_metrics + conversion_metrics
+# -----------------------------------------------------------------------------
+# OAuth endpoints (one-time bootstrap)
+# -----------------------------------------------------------------------------
+@app.route("/oauth/start")
+def oauth_start():
+    """Start OAuth to mint the first refresh_token."""
+    if not APP_ID or not APP_SECRET:
+        return jsonify({"error": True, "message": "APP_ID/APP_SECRET missing"}), 400
+    redirect_uri = get_redirect_uri()
+    params = {
+        "client_id": APP_ID,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "ads:read",  # add more scopes if you need them later
+        "state": os.urandom(12).hex(),
+    }
+    return jsonify({
+        "authorize_url": f"{OAUTH_AUTHORIZE_URL}?{urlencode(params)}",
+        "note": "Open authorize_url in a browser, approve, you'll be redirected to /oauth/callback"
+    })
 
-def safe_api_response(func):
-    """Decorator to safely handle API calls and return proper JSON responses"""
-    @wraps(func)
-    def wrapper(*args, **kwargs):
-        try:
-            return func(*args, **kwargs)
-        except Exception as e:
-            error_msg = str(e)
-            logger.error(f"API call failed in {func.__name__}: {error_msg}")
+@app.route(REDIRECT_PATH)
+def oauth_callback():
+    """Handle Pinterest redirect, exchange code for tokens."""
+    if request.args.get("error"):
+        return jsonify({"error": True, "message": request.args.get("error")}), 400
+    code = request.args.get("code")
+    if not code:
+        return jsonify({"error": True, "message": "Missing `code` param"}), 400
+    redirect_uri = get_redirect_uri()
+    payload = token_manager.exchange_code_for_tokens(code, redirect_uri)
+    # You should copy payload["refresh_token"] into your env (PINTEREST_REFRESH_TOKEN) for persistence.
+    return jsonify({
+        "message": "OAuth complete. Store refresh_token for persistence.",
+        "received": {
+            "access_token_preview": (payload.get("access_token") or "")[:8] + "...",
+            "refresh_token_preview": (payload.get("refresh_token") or "")[:8] + "...",
+            "expires_in": payload.get("expires_in"),
+        }
+    })
 
-            # Return structured error response
-            return jsonify({
-                "error": True,
-                "message": error_msg,
-                "function": func.__name__,
-                "timestamp": datetime.now().isoformat()
-            }), 500
-    return wrapper
-
-# =============================================================================
-# API ENDPOINTS
-# =============================================================================
-
-@app.route('/')
+# -----------------------------------------------------------------------------
+# API: Health / Info
+# -----------------------------------------------------------------------------
+@app.route("/")
 def health_check():
-    """Health check endpoint"""
     return jsonify({
         "status": "Pinterest Ads API is running",
-        "version": "2.2.0",  # Updated version
+        "version": "3.0.0",
         "timestamp": datetime.now().isoformat(),
         "features": [
-            "✅ Campaign, AdGroup, and Ad level analytics",
-            "✅ Comprehensive conversion tracking",
-            "✅ Video performance metrics",
-            "✅ Placement insights (device targeting)",
-            "✅ Interest analytics",
-            "✅ Pin performance tracking",
-            "✅ Keyword analytics",
-            "✅ Custom audiences",
-            "✅ Rate limiting and error handling",
-            "✅ USD currency support",
-            "✅ Custom date ranges (NEW)"  # Added this
+            "✅ OAuth + refresh with 401 retry",
+            "✅ Campaign / AdGroup / Ad analytics",
+            "✅ Conversions & video metrics",
+            "✅ Placement & interest insights",
+            "✅ Pin performance",
+            "✅ Rate limiting & error handling",
+            "✅ Custom date ranges"
         ],
         "endpoints": {
             "health": "/",
+            "oauth_start": "/oauth/start",
+            "oauth_callback": REDIRECT_PATH,
             "test_connection": "/test",
             "ad_account_info": "/account",
             "campaigns": "/campaigns",
@@ -316,574 +406,271 @@ def health_check():
             "interest_analytics": "/campaigns/<campaign_id>/interest-analytics",
             "pin_performance": "/pin-performance"
         },
-        "date_range_options": {
-            "presets": ["TODAY", "YESTERDAY", "LAST_7_DAYS", "LAST_14_DAYS", "LAST_30_DAYS"],
-            "custom": "Use start_date and end_date parameters (format: YYYY-MM-DD)"
+        "env_check": {
+            "PINTEREST_APP_ID": "✅" if APP_ID else "❌",
+            "PINTEREST_APP_SECRET": "✅" if APP_SECRET else "❌",
+            "PINTEREST_AD_ACCOUNT_ID": "✅" if AD_ACCOUNT_ID else "❌",
+            "PINTEREST_REFRESH_TOKEN": "✅" if INITIAL_REFRESH_TOKEN else "❌ (run /oauth/start → /oauth/callback & set it)"
         }
     })
 
-@app.route('/test')
+@app.route("/test")
 @safe_api_response
 def test_connection():
-    """Test connection to Pinterest Ads API and get account info"""
-    try:
-        # Test with user account endpoint
-        user_response = make_pinterest_request("GET", "user_account")
+    """Ping user account + ad account using auto-refreshed access token."""
+    user = make_pinterest_request("GET", "user_account")
+    acct = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}")
+    return jsonify({
+        "connection_status": "✅ Connected",
+        "user_info": {"username": user.get("username"), "account_type": user.get("account_type")},
+        "ad_account_info": {
+            "id": acct.get("id"),
+            "name": acct.get("name"),
+            "currency": acct.get("currency"),
+            "country": acct.get("country"),
+            "permissions": acct.get("permissions", [])
+        },
+        "api_version": PINTEREST_API_VERSION,
+        "rate_limit": f"{CALLS_PER_MINUTE}/min"
+    })
 
-        # Get ad account info
-        ad_account_response = make_pinterest_request(
-            "GET",
-            f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}"
-        )
-
-        result = {
-            "connection_status": "✅ Connected successfully",
-            "user_info": {
-                "username": user_response.get("username"),
-                "account_type": user_response.get("account_type")
-            },
-            "ad_account_info": {
-                "id": ad_account_response.get("id"),
-                "name": ad_account_response.get("name"),
-                "currency": ad_account_response.get("currency"),
-                "country": ad_account_response.get("country"),
-                "permissions": ad_account_response.get("permissions", [])
-            },
-            "api_version": PINTEREST_API_VERSION,
-            "app_id": PINTEREST_APP_ID,
-            "rate_limit_info": f"Rate limited to {CALLS_PER_MINUTE} calls/minute",
-            "available_scopes": "ads:read (write operations require additional permissions)",
-            "environment_check": {
-                "PINTEREST_ACCESS_TOKEN": "✅ Set" if PINTEREST_ACCESS_TOKEN else "❌ Missing",
-                "PINTEREST_AD_ACCOUNT_ID": "✅ Set" if PINTEREST_AD_ACCOUNT_ID else "❌ Missing",
-                "PINTEREST_APP_ID": "✅ Set" if PINTEREST_APP_ID else "❌ Missing",
-                "PINTEREST_APP_SECRET": "✅ Set" if PINTEREST_APP_SECRET else "❌ Missing"
-            }
-        }
-
-        return jsonify(result)
-
-    except Exception as e:
-        return jsonify({"error": True, "message": f"Connection test failed: {str(e)}"}), 500
-
-@app.route('/account')
+# -----------------------------------------------------------------------------
+# Core Business Endpoints (your originals, updated to use AD_ACCOUNT_ID)
+# -----------------------------------------------------------------------------
+@app.route("/account")
 @safe_api_response
 def get_ad_account_info():
-    """Get detailed ad account information including currency and permissions"""
-    response = make_pinterest_request("GET", f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}")
-    return jsonify(response)
+    return jsonify(make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}"))
 
-@app.route('/campaigns')
+@app.route("/campaigns")
 @safe_api_response
 def get_campaigns():
-    """Get advertising campaigns from Pinterest Ads"""
-    entity_statuses = request.args.get('entity_statuses', 'ACTIVE,PAUSED').split(',')
-    limit = int(request.args.get('limit', 25))
+    entity_statuses = request.args.get("entity_statuses", "ACTIVE,PAUSED").split(",")
+    limit = int(request.args.get("limit", 25))
+    params = {"entity_statuses": ",".join(entity_statuses), "page_size": limit}
+    resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/campaigns", params=params)
+    campaigns = [{
+        "id": c.get("id"),
+        "name": c.get("name"),
+        "status": c.get("status"),
+        "objective_type": c.get("objective_type"),
+        "daily_spend_cap": c.get("daily_spend_cap"),
+        "daily_spend_cap_formatted": f"${c.get('daily_spend_cap', 0)/1_000_000:.2f}" if c.get("daily_spend_cap") else "No daily cap",
+        "lifetime_spend_cap": c.get("lifetime_spend_cap"),
+        "lifetime_spend_cap_formatted": f"${c.get('lifetime_spend_cap', 0)/1_000_000:.2f}" if c.get("lifetime_spend_cap") else "No lifetime cap",
+        "created_time": c.get("created_time"),
+        "updated_time": c.get("updated_time"),
+    } for c in resp.get("items", [])]
+    return jsonify({"total_campaigns": len(campaigns), "campaigns": campaigns})
 
-    params = {
-        "entity_statuses": ",".join(entity_statuses),
-        "page_size": limit
-    }
-
-    response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/campaigns",
-        params=params
-    )
-
-    campaigns = []
-    for campaign in response.get("items", []):
-        campaigns.append({
-            "id": campaign.get("id"),
-            "name": campaign.get("name"),
-            "status": campaign.get("status"),
-            "objective_type": campaign.get("objective_type"),
-            "daily_spend_cap": campaign.get("daily_spend_cap"),
-            "daily_spend_cap_formatted": f"${campaign.get('daily_spend_cap', 0) / 1000000:.2f}" if campaign.get('daily_spend_cap') else "No daily cap",
-            "lifetime_spend_cap": campaign.get("lifetime_spend_cap"),
-            "lifetime_spend_cap_formatted": f"${campaign.get('lifetime_spend_cap', 0) / 1000000:.2f}" if campaign.get('lifetime_spend_cap') else "No lifetime cap",
-            "created_time": campaign.get("created_time"),
-            "updated_time": campaign.get("updated_time")
-        })
-
-    result = {
-        "total_campaigns": len(campaigns),
-        "campaigns": campaigns
-    }
-
-    return jsonify(result)
-
-@app.route('/campaigns/<campaign_id>/analytics')
+@app.route("/campaigns/<campaign_id>/analytics")
 @safe_api_response
 def get_campaign_analytics(campaign_id):
-    """Get performance metrics for a campaign"""
-    # Check for custom dates first
-    start_date = request.args.get('start_date')
-    end_date = request.args.get('end_date')
-
-    # If no custom dates provided, fall back to date_preset
-    if not start_date or not end_date:
-        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
-        start_date, end_date = get_date_range(date_preset)
-
-    granularity = request.args.get('granularity', 'DAY')
-
-    # Use provided metrics or defaults
-    metrics_param = request.args.get('metrics')
-    if metrics_param:
-        metrics = metrics_param.split(',')
-    else:
-        metrics = get_default_metrics("campaign")
-
-    params = {
-        "start_date": start_date,
-        "end_date": end_date,
-        "columns": ",".join(metrics),
-        "granularity": granularity
-    }
-
-    response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/campaigns/analytics",
-        params={**params, "campaign_ids": campaign_id}
-    )
-
-    # Calculate summary
-    summary = {
-        "campaign_id": campaign_id,
-        "date_range": f"{start_date} to {end_date}",
-        "granularity": granularity,
-        "daily_data": response,
-        "totals": {},
-        "averages": {}
-    }
-
-    # Aggregate totals and calculate averages
-    if response:
-        for metric in metrics:
-            values = [float(day.get(metric, 0)) for day in response if day.get(metric) is not None]
-            if values:
-                summary["totals"][metric] = sum(values)
-                summary["averages"][metric] = sum(values) / len(values)
-
-        # Add formatted currency values for spend metrics
+    start = request.args.get("start_date"); end = request.args.get("end_date")
+    if not start or not end:
+        start, end = get_date_range(request.args.get("date_preset", "LAST_7_DAYS"))
+    gran = request.args.get("granularity", "DAY")
+    metrics = request.args.get("metrics")
+    metrics = metrics.split(",") if metrics else get_default_metrics("campaign")
+    params = {"start_date": start, "end_date": end, "columns": ",".join(metrics), "granularity": gran}
+    resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/campaigns/analytics",
+                                  params={**params, "campaign_ids": campaign_id})
+    summary = {"campaign_id": campaign_id, "date_range": f"{start} to {end}", "granularity": gran,
+               "daily_data": resp, "totals": {}, "averages": {}}
+    if resp:
+        for m in metrics:
+            vals = [float(d.get(m, 0)) for d in resp if d.get(m) is not None]
+            if vals:
+                summary["totals"][m] = sum(vals)
+                summary["averages"][m] = sum(vals) / len(vals)
         if "SPEND_IN_DOLLAR" in summary["totals"]:
             summary["totals"]["SPEND_IN_DOLLAR_FORMATTED"] = f"${summary['totals']['SPEND_IN_DOLLAR']:.2f}"
-
-        # Calculate additional metrics
-        if "CLICKTHROUGH_1" in summary["totals"] and "PAID_IMPRESSION" in summary["totals"]:
-            if summary["totals"]["PAID_IMPRESSION"] > 0:
-                summary["calculated_ctr"] = (summary["totals"]["CLICKTHROUGH_1"] / summary["totals"]["PAID_IMPRESSION"]) * 100
-
+        if summary["totals"].get("PAID_IMPRESSION", 0) > 0 and "CLICKTHROUGH_1" in summary["totals"]:
+            summary["calculated_ctr"] = (summary["totals"]["CLICKTHROUGH_1"] / summary["totals"]["PAID_IMPRESSION"]) * 100
     return jsonify(summary)
 
-@app.route('/campaigns/<campaign_id>/ad-groups')
+@app.route("/campaigns/<campaign_id>/ad-groups")
 @safe_api_response
 def get_ad_groups(campaign_id):
-    """Get ad groups for a campaign"""
-    entity_statuses = request.args.get('entity_statuses', 'ACTIVE,PAUSED').split(',')
-    limit = int(request.args.get('limit', 50))
+    entity_statuses = request.args.get("entity_statuses", "ACTIVE,PAUSED").split(",")
+    limit = int(request.args.get("limit", 50))
+    params = {"campaign_ids": campaign_id, "entity_statuses": ",".join(entity_statuses), "page_size": limit}
+    resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/ad_groups", params=params)
+    ags = [{
+        "id": ag.get("id"),
+        "name": ag.get("name"),
+        "status": ag.get("status"),
+        "campaign_id": ag.get("campaign_id"),
+        "budget_in_micro_currency": ag.get("budget_in_micro_currency"),
+        "budget_formatted": f"${ag.get('budget_in_micro_currency',0)/1_000_000:.2f}" if ag.get("budget_in_micro_currency") else "No budget",
+        "bid_in_micro_currency": ag.get("bid_in_micro_currency"),
+        "bid_formatted": f"${ag.get('bid_in_micro_currency',0)/1_000_000:.2f}" if ag.get("bid_in_micro_currency") else "Auto-bid",
+        "optimization_goal_metadata": ag.get("optimization_goal_metadata"),
+        "targeting_spec": ag.get("targeting_spec"),
+        "created_time": ag.get("created_time"),
+        "updated_time": ag.get("updated_time")
+    } for ag in resp.get("items", [])]
+    return jsonify({"campaign_id": campaign_id, "total_ad_groups": len(ags), "ad_groups": ags})
 
-    params = {
-        "campaign_ids": campaign_id,
-        "entity_statuses": ",".join(entity_statuses),
-        "page_size": limit
-    }
-
-    response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/ad_groups",
-        params=params
-    )
-
-    ad_groups = []
-    for ad_group in response.get("items", []):
-        ad_groups.append({
-            "id": ad_group.get("id"),
-            "name": ad_group.get("name"),
-            "status": ad_group.get("status"),
-            "campaign_id": ad_group.get("campaign_id"),
-            "budget_in_micro_currency": ad_group.get("budget_in_micro_currency"),
-            "budget_formatted": f"${ad_group.get('budget_in_micro_currency', 0) / 1000000:.2f}" if ad_group.get('budget_in_micro_currency') else "No budget",
-            "bid_in_micro_currency": ad_group.get("bid_in_micro_currency"),
-            "bid_formatted": f"${ad_group.get('bid_in_micro_currency', 0) / 1000000:.2f}" if ad_group.get('bid_in_micro_currency') else "Auto-bid",
-            "optimization_goal_metadata": ad_group.get("optimization_goal_metadata"),
-            "targeting_spec": ad_group.get("targeting_spec"),
-            "created_time": ad_group.get("created_time"),
-            "updated_time": ad_group.get("updated_time")
-        })
-
-    result = {
-        "campaign_id": campaign_id,
-        "total_ad_groups": len(ad_groups),
-        "ad_groups": ad_groups
-    }
-
-    return jsonify(result)
-
-@app.route('/ad-groups/<ad_group_id>/analytics')
+@app.route("/ad-groups/<ad_group_id>/analytics")
 @safe_api_response
 def get_ad_group_analytics(ad_group_id):
-    """Get performance metrics for an ad group"""
-    # Check for custom dates first
-    start_date = request.args.get('start_date')
-    end_date = request.args.get('end_date')
-
-    # If no custom dates provided, fall back to date_preset
-    if not start_date or not end_date:
-        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
-        start_date, end_date = get_date_range(date_preset)
-
-    granularity = request.args.get('granularity', 'DAY')
-
-    # Use provided metrics or defaults
-    metrics_param = request.args.get('metrics')
-    if metrics_param:
-        metrics = metrics_param.split(',')
-    else:
-        metrics = get_default_metrics("ad_group")
-
-    params = {
-        "start_date": start_date,
-        "end_date": end_date,
-        "columns": ",".join(metrics),
-        "granularity": granularity,
-        "ad_group_ids": ad_group_id
-    }
-
-    response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/ad_groups/analytics",
-        params=params
-    )
-
-    # Calculate summary
-    summary = {
-        "ad_group_id": ad_group_id,
-        "date_range": f"{start_date} to {end_date}",
-        "granularity": granularity,
-        "analytics": response,
-        "totals": {},
-        "averages": {}
-    }
-
-    # Aggregate metrics
-    if response:
-        for metric in metrics:
-            values = [float(day.get(metric, 0)) for day in response if day.get(metric) is not None]
-            if values:
-                summary["totals"][metric] = sum(values)
-                summary["averages"][metric] = sum(values) / len(values)
-
+    start = request.args.get("start_date"); end = request.args.get("end_date")
+    if not start or not end:
+        start, end = get_date_range(request.args.get("date_preset", "LAST_7_DAYS"))
+    gran = request.args.get("granularity", "DAY")
+    metrics = request.args.get("metrics")
+    metrics = metrics.split(",") if metrics else get_default_metrics("ad_group")
+    params = {"start_date": start, "end_date": end, "columns": ",".join(metrics), "granularity": gran, "ad_group_ids": ad_group_id}
+    resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/ad_groups/analytics", params=params)
+    summary = {"ad_group_id": ad_group_id, "date_range": f"{start} to {end}", "granularity": gran, "analytics": resp, "totals": {}, "averages": {}}
+    if resp:
+        for m in metrics:
+            vals = [float(d.get(m, 0)) for d in resp if d.get(m) is not None]
+            if vals:
+                summary["totals"][m] = sum(vals)
+                summary["averages"][m] = sum(vals) / len(vals)
     return jsonify(summary)
 
-@app.route('/ad-groups/<ad_group_id>/ads')
+@app.route("/ad-groups/<ad_group_id>/ads")
 @safe_api_response
 def get_ads(ad_group_id):
-    """Get ads for an ad group"""
-    entity_statuses = request.args.get('entity_statuses', 'ACTIVE,PAUSED').split(',')
-    limit = int(request.args.get('limit', 50))
-
-    params = {
-        "ad_group_ids": ad_group_id,
-        "entity_statuses": ",".join(entity_statuses),
-        "page_size": limit
-    }
-
-    response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/ads",
-        params=params
-    )
-
-    ads = []
-    for ad in response.get("items", []):
-        ads.append({
-            "id": ad.get("id"),
-            "ad_group_id": ad.get("ad_group_id"),
-            "name": ad.get("name"),
-            "status": ad.get("status"),
-            "creative_type": ad.get("creative_type"),
-            "pin_id": ad.get("pin_id"),
-            "destination_url": ad.get("destination_url"),
-            "click_tracking_url": ad.get("click_tracking_url"),
-            "created_time": ad.get("created_time"),
-            "updated_time": ad.get("updated_time")
-        })
-
-    result = {
-        "ad_group_id": ad_group_id,
-        "total_ads": len(ads),
-        "ads": ads,
-        "creative_type_breakdown": {}
-    }
-
-    # Add creative type breakdown
+    entity_statuses = request.args.get("entity_statuses", "ACTIVE,PAUSED").split(",")
+    limit = int(request.args.get("limit", 50))
+    params = {"ad_group_ids": ad_group_id, "entity_statuses": ",".join(entity_statuses), "page_size": limit}
+    resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/ads", params=params)
+    ads = [{
+        "id": ad.get("id"),
+        "ad_group_id": ad.get("ad_group_id"),
+        "name": ad.get("name"),
+        "status": ad.get("status"),
+        "creative_type": ad.get("creative_type"),
+        "pin_id": ad.get("pin_id"),
+        "destination_url": ad.get("destination_url"),
+        "click_tracking_url": ad.get("click_tracking_url"),
+        "created_time": ad.get("created_time"),
+        "updated_time": ad.get("updated_time")
+    } for ad in resp.get("items", [])]
+    breakdown = {}
     for ad in ads:
-        creative_type = ad.get("creative_type", "Unknown")
-        result["creative_type_breakdown"][creative_type] = result["creative_type_breakdown"].get(creative_type, 0) + 1
+        ct = ad.get("creative_type", "Unknown")
+        breakdown[ct] = breakdown.get(ct, 0) + 1
+    return jsonify({"ad_group_id": ad_group_id, "total_ads": len(ads), "ads": ads, "creative_type_breakdown": breakdown})
 
-    return jsonify(result)
-
-@app.route('/ads/<ad_id>/analytics')
+@app.route("/ads/<ad_id>/analytics")
 @safe_api_response
 def get_ad_analytics(ad_id):
-    """Get performance metrics for an individual ad"""
-    # Check for custom dates first
-    start_date = request.args.get('start_date')
-    end_date = request.args.get('end_date')
-
-    # If no custom dates provided, fall back to date_preset
-    if not start_date or not end_date:
-        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
-        start_date, end_date = get_date_range(date_preset)
-
-    granularity = request.args.get('granularity', 'DAY')
-
-    # Use provided metrics or defaults
-    metrics_param = request.args.get('metrics')
-    if metrics_param:
-        metrics = metrics_param.split(',')
-    else:
-        metrics = get_default_metrics("ad")
-
-    params = {
-        "start_date": start_date,
-        "end_date": end_date,
-        "columns": ",".join(metrics),
-        "granularity": granularity,
-        "ad_ids": ad_id
-    }
-
-    response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/ads/analytics",
-        params=params
-    )
-
-    # Calculate summary
-    summary = {
-        "ad_id": ad_id,
-        "date_range": f"{start_date} to {end_date}",
-        "granularity": granularity,
-        "analytics": response,
-        "totals": {},
-        "averages": {}
-    }
-
-    # Aggregate metrics
-    if response:
-        for metric in metrics:
-            values = [float(day.get(metric, 0)) for day in response if day.get(metric) is not None]
-            if values:
-                summary["totals"][metric] = sum(values)
-                summary["averages"][metric] = sum(values) / len(values)
-
+    start = request.args.get("start_date"); end = request.args.get("end_date")
+    if not start or not end:
+        start, end = get_date_range(request.args.get("date_preset", "LAST_7_DAYS"))
+    gran = request.args.get("granularity", "DAY")
+    metrics = request.args.get("metrics")
+    metrics = metrics.split(",") if metrics else get_default_metrics("ad")
+    params = {"start_date": start, "end_date": end, "columns": ",".join(metrics), "granularity": gran, "ad_ids": ad_id}
+    resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/ads/analytics", params=params)
+    summary = {"ad_id": ad_id, "date_range": f"{start} to {end}", "granularity": gran, "analytics": resp, "totals": {}, "averages": {}}
+    if resp:
+        for m in metrics:
+            vals = [float(d.get(m, 0)) for d in resp if d.get(m) is not None]
+            if vals:
+                summary["totals"][m] = sum(vals)
+                summary["averages"][m] = sum(vals) / len(vals)
     return jsonify(summary)
 
-@app.route('/account/analytics')
+@app.route("/account/analytics")
 @safe_api_response
 def get_account_analytics():
-    """Get account-level performance analytics"""
-    # Check for custom dates first
-    start_date = request.args.get('start_date')
-    end_date = request.args.get('end_date')
-
-    # If no custom dates provided, fall back to date_preset
-    if not start_date or not end_date:
-        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
-        start_date, end_date = get_date_range(date_preset)
-
-    granularity = request.args.get('granularity', 'DAY')
-
-    # Use provided metrics or defaults
-    metrics_param = request.args.get('metrics')
-    if metrics_param:
-        metrics = metrics_param.split(',')
-    else:
-        metrics = get_default_metrics("account")
-
-    params = {
-        "start_date": start_date,
-        "end_date": end_date,
-        "columns": ",".join(metrics),
-        "granularity": granularity
-    }
-
-    response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/analytics",
-        params=params
-    )
-
-    # Calculate totals
-    summary = {
-        "date_range": f"{start_date} to {end_date}",
-        "granularity": granularity,
-        "daily_data": response,
-        "totals": {},
-        "averages": {}
-    }
-
-    if response:
-        for metric in metrics:
-            values = [float(day.get(metric, 0)) for day in response if day.get(metric) is not None]
-            if values:
-                summary["totals"][metric] = sum(values)
-                summary["averages"][metric] = sum(values) / len(values)
-
-        # Add formatted values
+    start = request.args.get("start_date"); end = request.args.get("end_date")
+    if not start or not end:
+        start, end = get_date_range(request.args.get("date_preset", "LAST_7_DAYS"))
+    gran = request.args.get("granularity", "DAY")
+    metrics = request.args.get("metrics")
+    metrics = metrics.split(",") if metrics else get_default_metrics("account")
+    params = {"start_date": start, "end_date": end, "columns": ",".join(metrics), "granularity": gran}
+    resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/analytics", params=params)
+    summary = {"date_range": f"{start} to {end}", "granularity": gran, "daily_data": resp, "totals": {}, "averages": {}}
+    if resp:
+        for m in metrics:
+            vals = [float(d.get(m, 0)) for d in resp if d.get(m) is not None]
+            if vals:
+                summary["totals"][m] = sum(vals)
+                summary["averages"][m] = sum(vals) / len(vals)
         if "SPEND_IN_DOLLAR" in summary["totals"]:
             summary["totals"]["SPEND_IN_DOLLAR_FORMATTED"] = f"${summary['totals']['SPEND_IN_DOLLAR']:.2f}"
             summary["averages"]["SPEND_IN_DOLLAR_FORMATTED"] = f"${summary['averages']['SPEND_IN_DOLLAR']:.2f}"
-
     return jsonify(summary)
 
-@app.route('/campaigns/<campaign_id>/video-analytics')
+@app.route("/campaigns/<campaign_id>/video-analytics")
 @safe_api_response
 def get_video_analytics(campaign_id):
-    """Get detailed video performance metrics for campaigns with video ads"""
-    # Check for custom dates first
-    start_date = request.args.get('start_date')
-    end_date = request.args.get('end_date')
-
-    # If no custom dates provided, fall back to date_preset
-    if not start_date or not end_date:
-        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
-        start_date, end_date = get_date_range(date_preset)
-
-    # Video-specific metrics
+    start = request.args.get("start_date"); end = request.args.get("end_date")
+    if not start or not end:
+        start, end = get_date_range(request.args.get("date_preset", "LAST_7_DAYS"))
     video_metrics = get_default_metrics("video")
-
-    params = {
-        "start_date": start_date,
-        "end_date": end_date,
-        "columns": ",".join(video_metrics),
-        "granularity": "DAY",
-        "campaign_ids": campaign_id
-    }
-
-    response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/campaigns/analytics",
-        params=params
-    )
-
-    # Calculate video performance summary
-    summary = {
-        "campaign_id": campaign_id,
-        "date_range": f"{start_date} to {end_date}",
-        "video_analytics": response,
-        "video_performance_summary": {},
-        "completion_funnel": {}
-    }
-
-    if response:
-        # Calculate totals
-        total_starts = sum(float(day.get("TOTAL_VIDEO_P0_COMBINED", 0)) for day in response)
-        total_25 = sum(float(day.get("TOTAL_VIDEO_P25_COMBINED", 0)) for day in response)
-        total_50 = sum(float(day.get("TOTAL_VIDEO_P50_COMBINED", 0)) for day in response)
-        total_75 = sum(float(day.get("TOTAL_VIDEO_P75_COMBINED", 0)) for day in response)
-        total_95 = sum(float(day.get("TOTAL_VIDEO_P95_COMBINED", 0)) for day in response)
-        total_100 = sum(float(day.get("TOTAL_VIDEO_P100_COMPLETE", 0)) for day in response)
-
+    params = {"start_date": start, "end_date": end, "columns": ",".join(video_metrics), "granularity": "DAY", "campaign_ids": campaign_id}
+    resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/campaigns/analytics", params=params)
+    summary = {"campaign_id": campaign_id, "date_range": f"{start} to {end}", "video_analytics": resp,
+               "video_performance_summary": {}, "completion_funnel": {}}
+    if resp:
+        total_starts = sum(float(d.get("TOTAL_VIDEO_P0_COMBINED", 0)) for d in resp)
+        total_25 = sum(float(d.get("TOTAL_VIDEO_P25_COMBINED", 0)) for d in resp)
+        total_50 = sum(float(d.get("TOTAL_VIDEO_P50_COMBINED", 0)) for d in resp)
+        total_75 = sum(float(d.get("TOTAL_VIDEO_P75_COMBINED", 0)) for d in resp)
+        total_95 = sum(float(d.get("TOTAL_VIDEO_P95_COMBINED", 0)) for d in resp)
+        total_100 = sum(float(d.get("TOTAL_VIDEO_P100_COMPLETE", 0)) for d in resp)
         summary["video_performance_summary"] = {
             "total_video_starts": int(total_starts),
-            "total_video_views": sum(float(day.get("TOTAL_VIDEO_MRC_VIEWS", 0)) for day in response),
-            "average_watch_time_seconds": sum(float(day.get("TOTAL_VIDEO_AVG_WATCHTIME_IN_SECOND", 0)) for day in response) / len(response) if response else 0,
-            "total_spend": sum(float(day.get("SPEND_IN_DOLLAR", 0)) for day in response)
+            "total_video_views": sum(float(d.get("TOTAL_VIDEO_MRC_VIEWS", 0)) for d in resp),
+            "average_watch_time_seconds": (sum(float(d.get("TOTAL_VIDEO_AVG_WATCHTIME_IN_SECOND", 0)) for d in resp) / len(resp)) if resp else 0,
+            "total_spend": sum(float(d.get("SPEND_IN_DOLLAR", 0)) for d in resp)
         }
-
-        # Calculate completion rates
         if total_starts > 0:
             summary["completion_funnel"] = {
-                "25_percent": {"count": int(total_25), "rate": f"{(total_25 / total_starts * 100):.2f}%"},
-                "50_percent": {"count": int(total_50), "rate": f"{(total_50 / total_starts * 100):.2f}%"},
-                "75_percent": {"count": int(total_75), "rate": f"{(total_75 / total_starts * 100):.2f}%"},
-                "95_percent": {"count": int(total_95), "rate": f"{(total_95 / total_starts * 100):.2f}%"},
-                "100_percent": {"count": int(total_100), "rate": f"{(total_100 / total_starts * 100):.2f}%"}
+                "25_percent": {"count": int(total_25), "rate": f"{(total_25/total_starts*100):.2f}%"},
+                "50_percent": {"count": int(total_50), "rate": f"{(total_50/total_starts*100):.2f}%"},
+                "75_percent": {"count": int(total_75), "rate": f"{(total_75/total_starts*100):.2f}%"},
+                "95_percent": {"count": int(total_95), "rate": f"{(total_95/total_starts*100):.2f}%"},
+                "100_percent": {"count": int(total_100), "rate": f"{(total_100/total_starts*100):.2f}%"},
             }
-
     return jsonify(summary)
 
-@app.route('/campaigns/<campaign_id>/placement-insights')
+@app.route("/campaigns/<campaign_id>/placement-insights")
 @safe_api_response
 def get_placement_insights(campaign_id):
-    """Get performance breakdown by placement (device type and platform)"""
-    # Check for custom dates first
-    start_date = request.args.get('start_date')
-    end_date = request.args.get('end_date')
+    start = request.args.get("start_date"); end = request.args.get("end_date")
+    if not start or not end:
+        start, end = get_date_range(request.args.get("date_preset", "LAST_7_DAYS"))
 
-    # If no custom dates provided, fall back to date_preset
-    if not start_date or not end_date:
-        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
-        start_date, end_date = get_date_range(date_preset)
+    metrics = ["SPEND_IN_DOLLAR","PAID_IMPRESSION","CLICKTHROUGH_1","CTR","CPM_IN_DOLLAR","ECPC_IN_DOLLAR","TOTAL_CONVERSIONS","REPIN_1"]
 
-    # Get analytics by device type - using ad group level for more detail
-    metrics = [
-        "SPEND_IN_DOLLAR",
-        "PAID_IMPRESSION",
-        "CLICKTHROUGH_1",
-        "CTR",
-        "CPM_IN_DOLLAR",
-        "ECPC_IN_DOLLAR",
-        "TOTAL_CONVERSIONS",
-        "REPIN_1"
-    ]
+    # fetch ad groups for device targeting snapshot
+    ad_groups_params = {"campaign_ids": campaign_id, "entity_statuses": "ACTIVE,PAUSED", "page_size": 100}
+    ad_groups_resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/ad_groups", params=ad_groups_params)
 
-    # Get campaign ad groups first
-    ad_groups_params = {
-        "campaign_ids": campaign_id,
-        "entity_statuses": "ACTIVE,PAUSED",
-        "page_size": 100
-    }
+    device_breakdown = {"all_devices": {"ad_groups": [], "metrics": {}},
+                        "mobile": {"ad_groups": [], "metrics": {}},
+                        "desktop": {"ad_groups": [], "metrics": {}},
+                        "tablet": {"ad_groups": [], "metrics": {}}}
 
-    ad_groups_response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/ad_groups",
-        params=ad_groups_params
-    )
+    for ag in ad_groups_resp.get("items", []):
+        spec = ag.get("targeting_spec", {}) or {}
+        apps = spec.get("APPTYPE", [])
+        if "web" in apps and any(m in apps for m in ["web_mobile","iphone","android_mobile"]):
+            device_breakdown["all_devices"]["ad_groups"].append(ag.get("id"))
+        elif "web" in apps:
+            device_breakdown["desktop"]["ad_groups"].append(ag.get("id"))
+        elif any(m in apps for m in ["web_mobile","iphone","android_mobile"]):
+            device_breakdown["mobile"]["ad_groups"].append(ag.get("id"))
+        elif any(t in apps for t in ["ipad","android_tablet"]):
+            device_breakdown["tablet"]["ad_groups"].append(ag.get("id"))
 
-    # Analyze targeting specs to understand device placement
-    device_breakdown = {
-        "all_devices": {"ad_groups": [], "metrics": {}},
-        "mobile": {"ad_groups": [], "metrics": {}},
-        "desktop": {"ad_groups": [], "metrics": {}},
-        "tablet": {"ad_groups": [], "metrics": {}}
-    }
+    params = {"start_date": start, "end_date": end, "columns": ",".join(metrics), "granularity": "TOTAL"}
+    camp_resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/campaigns/analytics",
+                                       params={**params, "campaign_ids": campaign_id})
 
-    for ad_group in ad_groups_response.get("items", []):
-        targeting_spec = ad_group.get("targeting_spec", {})
-        app_types = targeting_spec.get("APPTYPE", [])
-
-        # Categorize by device type
-        if "web" in app_types and any(mobile in app_types for mobile in ["web_mobile", "iphone", "android_mobile"]):
-            device_breakdown["all_devices"]["ad_groups"].append(ad_group.get("id"))
-        elif "web" in app_types:
-            device_breakdown["desktop"]["ad_groups"].append(ad_group.get("id"))
-        elif any(mobile in app_types for mobile in ["web_mobile", "iphone", "android_mobile"]):
-            device_breakdown["mobile"]["ad_groups"].append(ad_group.get("id"))
-        elif any(tablet in app_types for tablet in ["ipad", "android_tablet"]):
-            device_breakdown["tablet"]["ad_groups"].append(ad_group.get("id"))
-
-    # Get analytics for each device category
-    params = {
-        "start_date": start_date,
-        "end_date": end_date,
-        "columns": ",".join(metrics),
-        "granularity": "TOTAL"
-    }
-
-    response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/campaigns/analytics",
-        params={**params, "campaign_ids": campaign_id}
-    )
-
-    # Create placement insights summary
     result = {
         "campaign_id": campaign_id,
-        "date_range": f"{start_date} to {end_date}",
+        "date_range": f"{start} to {end}",
         "placement_breakdown": {
             "targeting_analysis": {
                 "all_devices_ad_groups": len(device_breakdown["all_devices"]["ad_groups"]),
@@ -891,407 +678,218 @@ def get_placement_insights(campaign_id):
                 "desktop_only_ad_groups": len(device_breakdown["desktop"]["ad_groups"]),
                 "tablet_only_ad_groups": len(device_breakdown["tablet"]["ad_groups"])
             },
-            "campaign_totals": response[0] if response else {},
+            "campaign_totals": camp_resp[0] if camp_resp else {},
             "insights": []
         }
     }
 
-    # Generate insights
-    if response and response[0]:
-        total_data = response[0]
+    if camp_resp and camp_resp[0]:
+        t = camp_resp[0]
         result["placement_breakdown"]["insights"] = [
-            f"Campaign spending ${total_data.get('SPEND_IN_DOLLAR', 0):.2f} across all placements",
-            f"Average CTR: {total_data.get('CTR', 0):.2f}%",
-            f"Most ad groups ({len(device_breakdown['all_devices']['ad_groups'])}) target all device types",
-            "Consider device-specific optimization for better performance"
+            f"Campaign spend ${t.get('SPEND_IN_DOLLAR', 0):.2f}",
+            f"Average CTR: {t.get('CTR', 0):.2f}%",
+            f"{len(device_breakdown['all_devices']['ad_groups'])} ad groups target all devices",
+            "Consider device-specific optimizations if CTR varies by device."
         ]
-
     return jsonify(result)
 
-@app.route('/campaigns/<campaign_id>/interest-analytics')
+@app.route("/campaigns/<campaign_id>/interest-analytics")
 @safe_api_response
 def get_interest_analytics(campaign_id):
-    """Get performance analytics by interest targeting"""
-    # Check for custom dates first
-    start_date = request.args.get('start_date')
-    end_date = request.args.get('end_date')
+    start = request.args.get("start_date"); end = request.args.get("end_date")
+    if not start or not end:
+        start, end = get_date_range(request.args.get("date_preset", "LAST_7_DAYS"))
 
-    # If no custom dates provided, fall back to date_preset
-    if not start_date or not end_date:
-        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
-        start_date, end_date = get_date_range(date_preset)
+    ad_groups_params = {"campaign_ids": campaign_id, "entity_statuses": "ACTIVE,PAUSED", "page_size": 100}
+    ag_resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/ad_groups", params=ad_groups_params)
 
-    # First get ad groups to analyze interest targeting
-    ad_groups_params = {
-        "campaign_ids": campaign_id,
-        "entity_statuses": "ACTIVE,PAUSED",
-        "page_size": 100
-    }
-
-    ad_groups_response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/ad_groups",
-        params=ad_groups_params
-    )
-
-    # Analyze interest targeting
     interest_breakdown = {}
-    ad_group_to_interests = {}
+    ag_to_interests = {}
 
-    for ad_group in ad_groups_response.get("items", []):
-        ad_group_id = ad_group.get("id")
-        targeting_spec = ad_group.get("targeting_spec", {})
-        interests = targeting_spec.get("INTEREST", [])
+    for ag in ag_resp.get("items", []):
+        ag_id = ag.get("id")
+        spec = ag.get("targeting_spec", {}) or {}
+        interests = spec.get("INTEREST", [])
+        ag_to_interests[ag_id] = interests
+        for iid in interests:
+            interest_breakdown.setdefault(iid, {"ad_groups": [], "metrics": {}})
+            interest_breakdown[iid]["ad_groups"].append(ag_id)
 
-        ad_group_to_interests[ad_group_id] = interests
+    if ag_to_interests:
+        metrics = ["SPEND_IN_DOLLAR","PAID_IMPRESSION","CLICKTHROUGH_1","CTR","CPM_IN_DOLLAR","ECPC_IN_DOLLAR","TOTAL_CONVERSIONS","REPIN_1","REPIN_RATE"]
+        params = {"start_date": start, "end_date": end, "columns": ",".join(metrics), "granularity": "TOTAL",
+                  "ad_group_ids": ",".join(ag_to_interests.keys())}
+        resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/ad_groups/analytics", params=params)
+        for row in resp or []:
+            ag_id = row.get("AD_GROUP_ID")
+            if ag_id in ag_to_interests:
+                for iid in ag_to_interests[ag_id]:
+                    for m in metrics:
+                        interest_breakdown[iid]["metrics"][m] = interest_breakdown[iid]["metrics"].get(m, 0) + float(row.get(m, 0))
 
-        for interest_id in interests:
-            if interest_id not in interest_breakdown:
-                interest_breakdown[interest_id] = {
-                    "ad_groups": [],
-                    "metrics": {}
-                }
-            interest_breakdown[interest_id]["ad_groups"].append(ad_group_id)
-
-    # Get analytics for each ad group
-    if ad_group_to_interests:
-        metrics = [
-            "SPEND_IN_DOLLAR",
-            "PAID_IMPRESSION",
-            "CLICKTHROUGH_1",
-            "CTR",
-            "CPM_IN_DOLLAR",
-            "ECPC_IN_DOLLAR",
-            "TOTAL_CONVERSIONS",
-            "REPIN_1",
-            "REPIN_RATE"
-        ]
-
-        params = {
-            "start_date": start_date,
-            "end_date": end_date,
-            "columns": ",".join(metrics),
-            "granularity": "TOTAL",
-            "ad_group_ids": ",".join(ad_group_to_interests.keys())
-        }
-
-        response = make_pinterest_request(
-            "GET",
-            f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/ad_groups/analytics",
-            params=params
-        )
-
-        # Aggregate metrics by interest
-        for data in response:
-            ad_group_id = data.get("AD_GROUP_ID")
-            if ad_group_id in ad_group_to_interests:
-                for interest_id in ad_group_to_interests[ad_group_id]:
-                    for metric in metrics:
-                        if metric not in interest_breakdown[interest_id]["metrics"]:
-                            interest_breakdown[interest_id]["metrics"][metric] = 0
-                        interest_breakdown[interest_id]["metrics"][metric] += float(data.get(metric, 0))
-
-    # Calculate performance by interest
-    interest_performance = []
-    for interest_id, data in interest_breakdown.items():
-        metrics = data["metrics"]
-        if metrics.get("PAID_IMPRESSION", 0) > 0:
-            performance = {
-                "interest_id": interest_id,
+    perf = []
+    for iid, data in interest_breakdown.items():
+        m = data["metrics"]
+        if m.get("PAID_IMPRESSION", 0) > 0:
+            perf.append({
+                "interest_id": iid,
                 "ad_groups_count": len(data["ad_groups"]),
-                "spend": f"${metrics.get('SPEND_IN_DOLLAR', 0):.2f}",
-                "impressions": int(metrics.get("PAID_IMPRESSION", 0)),
-                "clicks": int(metrics.get("CLICKTHROUGH_1", 0)),
-                "ctr": f"{metrics.get('CTR', 0):.2f}%",
-                "conversions": int(metrics.get("TOTAL_CONVERSIONS", 0)),
-                "save_rate": f"{metrics.get('REPIN_RATE', 0):.2f}%"
-            }
-            interest_performance.append(performance)
-
-    # Sort by spend
-    interest_performance.sort(key=lambda x: float(x["spend"].replace("$", "")), reverse=True)
+                "spend": f"${m.get('SPEND_IN_DOLLAR', 0):.2f}",
+                "impressions": int(m.get("PAID_IMPRESSION", 0)),
+                "clicks": int(m.get("CLICKTHROUGH_1", 0)),
+                "ctr": f"{m.get('CTR', 0):.2f}%",
+                "conversions": int(m.get("TOTAL_CONVERSIONS", 0)),
+                "save_rate": f"{m.get('REPIN_RATE', 0):.2f}%"
+            })
+    perf.sort(key=lambda x: float(x["spend"].strip("$")), reverse=True)
 
     result = {
         "campaign_id": campaign_id,
-        "date_range": f"{start_date} to {end_date}",
+        "date_range": f"{start} to {end}",
         "interest_analytics": {
             "total_interests_targeted": len(interest_breakdown),
-            "performance_by_interest": interest_performance[:10],  # Top 10 interests
+            "performance_by_interest": perf[:10],
             "insights": []
         }
     }
-
-    # Generate insights
-    if interest_performance:
-        best_ctr_interest = max(interest_performance, key=lambda x: float(x["ctr"].replace("%", "")))
+    if perf:
+        best_ctr = max(perf, key=lambda x: float(x["ctr"].strip("%")))
         result["interest_analytics"]["insights"] = [
-            f"Campaign targets {len(interest_breakdown)} different interest segments",
-            f"Best performing interest (CTR): {best_ctr_interest['interest_id']} with {best_ctr_interest['ctr']} CTR",
-            "Consider expanding successful interest segments with higher budgets"
+            f"Targets {len(interest_breakdown)} interest segments",
+            f"Best CTR interest: {best_ctr['interest_id']} ({best_ctr['ctr']})",
+            "Consider budget shifts toward top CTR interests."
         ]
-
     return jsonify(result)
 
-@app.route('/pin-performance')
+@app.route("/pin-performance")
 @safe_api_response
 def get_pin_performance():
-    """Get detailed performance metrics for individual pins across campaigns"""
-    campaign_id = request.args.get('campaign_id')
-    ad_group_id = request.args.get('ad_group_id')
-    limit = int(request.args.get('limit', 20))
+    campaign_id = request.args.get("campaign_id")
+    ad_group_id = request.args.get("ad_group_id")
+    limit = int(request.args.get("limit", 20))
+    start = request.args.get("start_date"); end = request.args.get("end_date")
+    if not start or not end:
+        start, end = get_date_range(request.args.get("date_preset", "LAST_7_DAYS"))
 
-    # Check for custom dates first
-    start_date = request.args.get('start_date')
-    end_date = request.args.get('end_date')
-
-    # If no custom dates provided, fall back to date_preset
-    if not start_date or not end_date:
-        date_preset = request.args.get('date_preset', 'LAST_7_DAYS')
-        start_date, end_date = get_date_range(date_preset)
-
-    # Get ads to find pins
     if ad_group_id:
-        ads_params = {
-            "ad_group_ids": ad_group_id,
-            "entity_statuses": "ACTIVE,PAUSED",
-            "page_size": limit
-        }
+        ads_params = {"ad_group_ids": ad_group_id, "entity_statuses": "ACTIVE,PAUSED", "page_size": limit}
     elif campaign_id:
-        # First get ad groups for the campaign
-        ad_groups_params = {
-            "campaign_ids": campaign_id,
-            "entity_statuses": "ACTIVE,PAUSED",
-            "page_size": 100
-        }
-        ad_groups_response = make_pinterest_request(
-            "GET",
-            f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/ad_groups",
-            params=ad_groups_params
-        )
-        ad_group_ids = [ag.get("id") for ag in ad_groups_response.get("items", [])]
-
-        if not ad_group_ids:
-            return jsonify({
-                "error": "No ad groups found for the specified campaign"
-            })
-
-        ads_params = {
-            "ad_group_ids": ",".join(ad_group_ids[:10]),  # Limit to first 10 ad groups
-            "entity_statuses": "ACTIVE,PAUSED",
-            "page_size": limit
-        }
+        ag_params = {"campaign_ids": campaign_id, "entity_statuses": "ACTIVE,PAUSED", "page_size": 100}
+        ag_resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/ad_groups", params=ag_params)
+        ag_ids = [ag.get("id") for ag in ag_resp.get("items", [])]
+        if not ag_ids:
+            return jsonify({"error": "No ad groups found for the specified campaign"})
+        ads_params = {"ad_group_ids": ",".join(ag_ids[:10]), "entity_statuses": "ACTIVE,PAUSED", "page_size": limit}
     else:
-        # Get account-wide top pins
-        ads_params = {
-            "entity_statuses": "ACTIVE",
-            "page_size": limit
-        }
+        ads_params = {"entity_statuses": "ACTIVE", "page_size": limit}
 
-    ads_response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/ads",
-        params=ads_params
-    )
+    ads_resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/ads", params=ads_params)
 
-    # Get analytics for each pin
-    pin_performance = []
-
-    for ad in ads_response.get("items", []):
-        ad_id = ad.get("id")
-        pin_id = ad.get("pin_id")
-
+    metrics = ["SPEND_IN_DOLLAR","PAID_IMPRESSION","CLICKTHROUGH_1","CTR","REPIN_1","REPIN_RATE","TOTAL_ENGAGEMENT","TOTAL_CONVERSIONS","ECPC_IN_DOLLAR"]
+    pin_perf = []
+    for ad in ads_resp.get("items", []):
+        ad_id = ad.get("id"); pin_id = ad.get("pin_id")
         if not pin_id:
             continue
-
-        # Get analytics for this ad
-        metrics = [
-            "SPEND_IN_DOLLAR",
-            "PAID_IMPRESSION",
-            "CLICKTHROUGH_1",
-            "CTR",
-            "REPIN_1",
-            "REPIN_RATE",
-            "TOTAL_ENGAGEMENT",
-            "TOTAL_CONVERSIONS",
-            "ECPC_IN_DOLLAR"
-        ]
-
-        params = {
-            "start_date": start_date,
-            "end_date": end_date,
-            "columns": ",".join(metrics),
-            "granularity": "TOTAL",
-            "ad_ids": ad_id
-        }
-
-        analytics_response = make_pinterest_request(
-            "GET",
-            f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/ads/analytics",
-            params=params
-        )
-
-        if analytics_response and analytics_response[0]:
-            data = analytics_response[0]
-            pin_data = {
+        params = {"start_date": start, "end_date": end, "columns": ",".join(metrics), "granularity": "TOTAL", "ad_ids": ad_id}
+        ar = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/ads/analytics", params=params)
+        if ar and ar[0]:
+            d = ar[0]
+            pin_perf.append({
                 "pin_id": pin_id,
                 "ad_id": ad_id,
                 "ad_name": ad.get("name"),
                 "creative_type": ad.get("creative_type"),
                 "status": ad.get("status"),
                 "metrics": {
-                    "spend": f"${data.get('SPEND_IN_DOLLAR', 0):.2f}",
-                    "impressions": int(data.get("PAID_IMPRESSION", 0)),
-                    "clicks": int(data.get("CLICKTHROUGH_1", 0)),
-                    "ctr": f"{data.get('CTR', 0):.3f}%",
-                    "saves": int(data.get("REPIN_1", 0)),
-                    "save_rate": f"{data.get('REPIN_RATE', 0):.2f}%",
-                    "pin_clicks": int(data.get("PIN_CLICK", 0)),
-                    "engagement": int(data.get("TOTAL_ENGAGEMENT", 0)),
-                    "conversions": int(data.get("TOTAL_CONVERSIONS", 0)),
-                    "cpc": f"${data.get('ECPC_IN_DOLLAR', 0):.2f}"
+                    "spend": f"${d.get('SPEND_IN_DOLLAR', 0):.2f}",
+                    "impressions": int(d.get("PAID_IMPRESSION", 0)),
+                    "clicks": int(d.get("CLICKTHROUGH_1", 0)),
+                    "ctr": f"{d.get('CTR', 0):.3f}%",
+                    "saves": int(d.get("REPIN_1", 0)),
+                    "save_rate": f"{d.get('REPIN_RATE', 0):.2f}%",
+                    "pin_clicks": int(d.get("PIN_CLICK", 0) or 0),
+                    "engagement": int(d.get("TOTAL_ENGAGEMENT", 0)),
+                    "conversions": int(d.get("TOTAL_CONVERSIONS", 0)),
+                    "cpc": f"${d.get('ECPC_IN_DOLLAR', 0):.2f}"
                 }
-            }
-            pin_performance.append(pin_data)
+            })
 
-    # Sort by spend
-    pin_performance.sort(key=lambda x: float(x["metrics"]["spend"].replace("$", "")), reverse=True)
-
-    # Calculate totals
-    total_spend = sum(float(p["metrics"]["spend"].replace("$", "")) for p in pin_performance)
-    total_impressions = sum(p["metrics"]["impressions"] for p in pin_performance)
-    total_clicks = sum(p["metrics"]["clicks"] for p in pin_performance)
-    total_saves = sum(p["metrics"]["saves"] for p in pin_performance)
+    pin_perf.sort(key=lambda x: float(x["metrics"]["spend"].strip("$")), reverse=True)
+    total_spend = sum(float(p["metrics"]["spend"].strip("$")) for p in pin_perf)
+    total_impr = sum(p["metrics"]["impressions"] for p in pin_perf)
+    total_clicks = sum(p["metrics"]["clicks"] for p in pin_perf)
+    total_saves = sum(p["metrics"]["saves"] for p in pin_perf)
 
     result = {
-        "date_range": f"{start_date} to {end_date}",
-        "filters": {
-            "campaign_id": campaign_id,
-            "ad_group_id": ad_group_id
-        },
+        "date_range": f"{start} to {end}",
+        "filters": {"campaign_id": campaign_id, "ad_group_id": ad_group_id},
         "pin_performance_summary": {
-            "total_pins_analyzed": len(pin_performance),
+            "total_pins_analyzed": len(pin_perf),
             "total_spend": f"${total_spend:.2f}",
-            "total_impressions": f"{total_impressions:,}",
+            "total_impressions": f"{total_impr:,}",
             "total_clicks": f"{total_clicks:,}",
             "total_saves": f"{total_saves:,}",
-            "average_ctr": f"{(total_clicks / total_impressions * 100):.2f}%" if total_impressions > 0 else "0%"
+            "average_ctr": f"{(total_clicks/total_impr*100):.2f}%" if total_impr > 0 else "0%"
         },
-        "top_performing_pins": pin_performance[:limit],
+        "top_performing_pins": pin_perf[:limit],
         "insights": []
     }
-
-    # Generate insights
-    if pin_performance:
-        # Find best performing pins
-        best_ctr_pin = max(pin_performance, key=lambda x: float(x["metrics"]["ctr"].replace("%", "")))
-        best_save_rate_pin = max(pin_performance, key=lambda x: float(x["metrics"]["save_rate"].replace("%", "")))
-
+    if pin_perf:
+        best_ctr = max(pin_perf, key=lambda x: float(x["metrics"]["ctr"].strip("%")))
+        best_save = max(pin_perf, key=lambda x: float(x["metrics"]["save_rate"].strip("%")))
         result["insights"] = [
-            f"Best CTR: {best_ctr_pin['ad_name']} with {best_ctr_pin['metrics']['ctr']} CTR",
-            f"Best save rate: {best_save_rate_pin['ad_name']} with {best_save_rate_pin['metrics']['save_rate']} save rate",
-            f"Video pins: {len([p for p in pin_performance if p['creative_type'] == 'VIDEO'])} out of {len(pin_performance)}",
-            "Consider creating more variations of top-performing pins"
+            f"Best CTR: {best_ctr['ad_name']} ({best_ctr['metrics']['ctr']})",
+            f"Best Save Rate: {best_save['ad_name']} ({best_save['metrics']['save_rate']})",
+            f"Video pins: {len([p for p in pin_perf if p['creative_type']=='VIDEO'])}/{len(pin_perf)}",
+            "Consider iterating top creatives and reallocating budget."
         ]
-
     return jsonify(result)
 
-@app.route('/audiences')
+@app.route("/audiences")
 @safe_api_response
 def get_audiences():
-    """Get custom audiences for targeting"""
-    limit = int(request.args.get('limit', 25))
+    limit = int(request.args.get("limit", 25))
+    resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/audiences", params={"page_size": limit})
+    audiences = [{
+        "id": a.get("id"),
+        "name": a.get("name"),
+        "audience_type": a.get("audience_type"),
+        "size": a.get("size"),
+        "status": a.get("status"),
+        "type": a.get("type"),
+        "created_time": a.get("created_timestamp"),
+        "updated_time": a.get("updated_time")
+    } for a in resp.get("items", [])]
+    return jsonify({"total_audiences": len(audiences), "audiences": audiences})
 
-    params = {
-        "page_size": limit
-    }
-
-    response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/audiences",
-        params=params
-    )
-
-    audiences = []
-    for audience in response.get("items", []):
-        audiences.append({
-            "id": audience.get("id"),
-            "name": audience.get("name"),
-            "audience_type": audience.get("audience_type"),
-            "size": audience.get("size"),
-            "status": audience.get("status"),
-            "type": audience.get("type"),
-            "created_time": audience.get("created_timestamp"),
-            "updated_time": audience.get("updated_time")
-        })
-
-    result = {
-        "total_audiences": len(audiences),
-        "audiences": audiences
-    }
-
-    return jsonify(result)
-
-@app.route('/ad-groups/<ad_group_id>/keywords')
+@app.route("/ad-groups/<ad_group_id>/keywords")
 @safe_api_response
 def get_keywords(ad_group_id):
-    """Get keyword performance for an ad group"""
-    limit = int(request.args.get('limit', 100))
+    limit = int(request.args.get("limit", 100))
+    resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/keywords", params={"ad_group_id": ad_group_id, "page_size": limit})
+    kws = [{
+        "id": k.get("id"),
+        "value": k.get("value"),
+        "match_type": k.get("match_type"),
+        "bid": k.get("bid"),
+        "bid_formatted": f"${k.get('bid',0)/1_000_000:.2f}" if k.get("bid") else "Auto-bid"
+    } for k in resp.get("items", [])]
+    return jsonify({"ad_group_id": ad_group_id, "total_keywords": len(kws), "keywords": kws})
 
-    params = {
-        "ad_group_id": ad_group_id,
-        "page_size": limit
-    }
-
-    response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/keywords",
-        params=params
-    )
-
-    keywords = []
-    for keyword in response.get("items", []):
-        keywords.append({
-            "id": keyword.get("id"),
-            "value": keyword.get("value"),
-            "match_type": keyword.get("match_type"),
-            "bid": keyword.get("bid"),
-            "bid_formatted": f"${keyword.get('bid', 0) / 1000000:.2f}" if keyword.get('bid') else "Auto-bid"
-        })
-
-    result = {
-        "ad_group_id": ad_group_id,
-        "total_keywords": len(keywords),
-        "keywords": keywords
-    }
-
-    return jsonify(result)
-
-@app.route('/conversion-tags')
+@app.route("/conversion-tags")
 @safe_api_response
 def get_conversion_tags():
-    """Get conversion tracking tags for the ad account"""
-    response = make_pinterest_request(
-        "GET",
-        f"ad_accounts/{PINTEREST_AD_ACCOUNT_ID}/conversion_tags"
-    )
-
-    tags = []
-    for tag in response.get("items", []):
-        tags.append({
-            "id": tag.get("id"),
-            "name": tag.get("name"),
-            "status": tag.get("status"),
-            "version": tag.get("version"),
-            "configs": tag.get("configs"),
-            "last_fired_time": tag.get("last_fired_time_ms")
-        })
-
-    result = {
-        "total_tags": len(tags),
-        "conversion_tags": tags
-    }
-
-    return jsonify(result)
+    resp = make_pinterest_request("GET", f"ad_accounts/{AD_ACCOUNT_ID}/conversion_tags")
+    tags = [{
+        "id": t.get("id"),
+        "name": t.get("name"),
+        "status": t.get("status"),
+        "version": t.get("version"),
+        "configs": t.get("configs"),
+        "last_fired_time": t.get("last_fired_time_ms")
+    } for t in resp.get("items", [])]
+    return jsonify({"total_tags": len(tags), "conversion_tags": tags})
 
 # Error handlers
 @app.errorhandler(404)
